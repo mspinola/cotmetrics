@@ -352,3 +352,70 @@ def test_source_code_column_prefers_quotes_then_plain_then_nothing():
         df.drop(columns=["CFTC_Contract_Market_Code_Quotes", const.CONTRACT_CODE_XLS]),
         categories.REPORT_DISAGG, 2)
     assert const.SOURCE_CODE not in neither.columns
+
+
+def _profile_frame(report=categories.REPORT_TFF, n=200):
+    """A built frame with one category pinned so its profile is known by hand.
+
+    The first category is net long on every report but the first quarter, and its
+    second is its exact mirror, so the opposed pair is not in doubt either.
+    """
+    raw = _frame(report, n=n, seed=4)
+    first, second = categories.categories_for(report)[:2]
+    net = np.where(np.arange(n) < n // 4, -20_000, 30_000) + np.arange(n) * 10
+    raw[first.long_col] = 50_000 + net
+    raw[first.short_col] = 50_000
+    raw[second.long_col] = 50_000
+    raw[second.short_col] = 50_000 + net
+    return categories.build_category_frame(raw, report, lookback_weeks=26), first, second
+
+
+def test_category_profile_counts_the_frame_it_was_given():
+    frame, first, _ = _profile_frame()
+    profile = categories.category_profile(frame, categories.REPORT_TFF)
+
+    assert profile["weeks"] == len(frame) == 200
+    assert profile["start"] == frame[const.REPORT_DATE_XLS].iloc[0]
+    assert profile["end"] == frame[const.REPORT_DATE_XLS].iloc[-1]
+    assert set(profile["categories"]) == {
+        s.key for s in categories.categories_for(categories.REPORT_TFF)}
+
+    share = frame[categories.pct_oi_col(first)]
+    got = profile["categories"][first.key]
+    assert got["long_share"] == pytest.approx(0.75)
+    assert got["median_pct_oi"] == pytest.approx(share.median())
+    assert got["low_pct_oi"] == pytest.approx(share.quantile(0.05))
+    assert got["high_pct_oi"] == pytest.approx(share.quantile(0.95))
+    assert got["latest_pct_oi"] == pytest.approx(share.iloc[-1])
+    assert got["latest_rank"] == pytest.approx((share <= share.iloc[-1]).mean())
+    assert got["low_pct_oi"] < got["median_pct_oi"] < got["high_pct_oi"]
+
+
+def test_category_profile_names_the_pair_that_trades_against_each_other():
+    """On weekly changes, not levels: the mirror pair is exactly -1 either way, but
+    levels of two unrelated trending series would also correlate."""
+    frame, first, second = _profile_frame()
+    a, b, corr = categories.category_profile(frame, categories.REPORT_TFF)["opposed"]
+
+    assert {a, b} == {first.key, second.key}
+    assert corr == pytest.approx(-1.0)
+
+
+def test_category_profile_declines_a_short_history():
+    frame, _, _ = _profile_frame(n=60)
+    assert categories.category_profile(frame, categories.REPORT_TFF) is None
+    assert categories.category_profile(frame, categories.REPORT_TFF, min_weeks=60)
+    assert categories.category_profile(pd.DataFrame(), categories.REPORT_TFF) is None
+
+
+def test_category_profile_describes_only_the_categories_the_market_has():
+    raw = _frame(categories.REPORT_DISAGG, n=150, seed=2)
+    swap = next(s for s in categories.categories_for(categories.REPORT_DISAGG)
+                if s.key == "swap")
+    raw = raw.drop(columns=[c for c in raw.columns if c.startswith("Swap_")])
+    frame = categories.build_category_frame(raw, categories.REPORT_DISAGG, 26)
+    profile = categories.category_profile(frame, categories.REPORT_DISAGG)
+
+    assert swap.key not in profile["categories"]
+    assert len(profile["categories"]) == 4
+    assert swap.key not in profile["opposed"][:2]
