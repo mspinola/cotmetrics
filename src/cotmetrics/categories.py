@@ -399,3 +399,83 @@ def present_categories(frame, report):
     if frame is None or frame.empty:
         return ()
     return tuple(s for s in categories_for(report) if net_col(s) in frame.columns)
+
+
+# Fewer reports than this and "what this category usually does here" is a year's
+# anecdote, so `category_profile` declines to describe it.
+PROFILE_MIN_WEEKS = 104
+
+
+def category_profile(frame, report, min_weeks=PROFILE_MIN_WEEKS):
+    """How each category has sat in ONE market, over the frame's whole history.
+
+    The same category name is a different animal from market to market: Asset
+    Managers are net short the Australian dollar three weeks in four and almost never
+    short the Mexican peso. Nothing in a net line says which is normal here, so this
+    says it, as counts over the frame and nothing modelled.
+
+    Returns None when the frame holds fewer than `min_weeks` reports or no category
+    carries a share of open interest. Otherwise a dict:
+
+        weeks        reports described
+        start, end   first and last report date
+        categories   {spec.key: {...}} for each present category, with
+            long_share      fraction of reports net long (net of exactly zero is not)
+            median_pct_oi   median net position, % of open interest
+            low_pct_oi      5th percentile of the same
+            high_pct_oi     95th percentile
+            latest_pct_oi   the last report's value
+            latest_rank     fraction of reports at or below the latest value
+        opposed      (key_a, key_b, correlation) for the pair of categories whose
+                     weekly CHANGES in net position are most negatively correlated,
+                     or None with fewer than two categories
+
+    `opposed` is computed on changes, never on levels: net positions are close to a
+    unit root, and two such series correlate in levels whether or not they are
+    related (docs/positioning-series-properties.md). Descriptive only. Positioning
+    extremes arrive in episodes, so none of these counts is that many independent
+    observations, and nothing here says what price did next.
+    """
+    specs = [s for s in present_categories(frame, report)
+             if pct_oi_col(s) in frame.columns]
+    if not specs or len(frame) < min_weeks:
+        return None
+
+    described = {}
+    for spec in specs:
+        net = frame[net_col(spec)].dropna()
+        share = frame[pct_oi_col(spec)].dropna()
+        if net.empty or share.empty:
+            continue
+        latest = float(share.iloc[-1])
+        described[spec.key] = {
+            "long_share": float((net > 0).mean()),
+            "median_pct_oi": float(share.median()),
+            "low_pct_oi": float(share.quantile(0.05)),
+            "high_pct_oi": float(share.quantile(0.95)),
+            "latest_pct_oi": latest,
+            "latest_rank": float((share <= latest).mean()),
+        }
+    if not described:
+        return None
+
+    opposed = None
+    kept = [s for s in specs if s.key in described]
+    if len(kept) >= 2:
+        changes = frame[[net_col(s) for s in kept]].diff()
+        corr = changes.corr()
+        best = None
+        for i, a in enumerate(kept):
+            for b in kept[i + 1:]:
+                value = corr.loc[net_col(a), net_col(b)]
+                if pd.notna(value) and (best is None or value < best[2]):
+                    best = (a.key, b.key, float(value))
+        opposed = best
+
+    if const.REPORT_DATE_XLS in frame.columns:
+        dates = pd.to_datetime(frame[const.REPORT_DATE_XLS])
+        start, end = dates.iloc[0], dates.iloc[-1]
+    else:
+        start, end = frame.index[0], frame.index[-1]
+    return {"weeks": len(frame), "start": start, "end": end,
+            "categories": described, "opposed": opposed}
