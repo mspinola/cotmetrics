@@ -20,8 +20,10 @@ because it reads the long-form canonical vintage schema through
 "reconcile" them; you would only be adding a mapping that has to stay correct.
 """
 
+import itertools
 from dataclasses import dataclass
 
+import numpy as np
 import pandas as pd
 
 import cotmetrics.constants as const
@@ -479,3 +481,106 @@ def category_profile(frame, report, min_weeks=PROFILE_MIN_WEEKS):
         start, end = frame.index[0], frame.index[-1]
     return {"weeks": len(frame), "start": start, "end": end,
             "categories": described, "opposed": opposed}
+
+
+# --- where a category sits in the Legacy report ---------------------------------
+
+# The category whose positions are the same line in both reports: the Legacy
+# report's Non-Reportable is this one, so it is on neither side of the split below.
+NONREPORTABLE_KEY = "nonreportable"
+# Below this share of the commercial moves explained, the split is not a stable
+# property of the market: who is commercial inside each category changes from week
+# to week, and a single number for the category would be invented precision.
+LEGACY_SHARE_MIN_FIT = 0.5
+
+
+def _bounded_least_squares(x, y):
+    """min |x b - y| subject to 0 <= b <= 1, exactly, for a handful of columns.
+
+    Every column is either free, pinned at 0 or pinned at 1; with four columns that
+    is 81 cases, each an ordinary least squares on the free ones. The best feasible
+    case is the constrained optimum, so nothing iterates and nothing needs scipy.
+    """
+    k = x.shape[1]
+    best, best_sse = None, np.inf
+    for state in itertools.product((None, 0.0, 1.0), repeat=k):
+        free = [i for i, v in enumerate(state) if v is None]
+        b = np.array([0.0 if v is None else v for v in state])
+        target = y - x @ b
+        if free:
+            sol, *_ = np.linalg.lstsq(x[:, free], target, rcond=None)
+            if np.any(sol < -1e-9) or np.any(sol > 1 + 1e-9):
+                continue
+            b[free] = np.clip(sol, 0.0, 1.0)
+        sse = float(((y - x @ b) ** 2).sum())
+        if sse < best_sse - 1e-12:
+            best, best_sse = b, sse
+    return best, best_sse
+
+
+def legacy_commercial_share(frame, commercial_net, report, weeks=None,
+                            min_weeks=PROFILE_MIN_WEEKS):
+    """How much of each category's weekly move lands in Legacy Commercial.
+
+    The Legacy report sorts the same traders by a different question (does this firm
+    hedge a business in this market?) than the category reports do (what kind of
+    firm is it?), so a category can sit in Commercial in one market and
+    Non-Commercial in the next. Nothing published says which. But both reports
+    partition one open interest, with the same Non-Reportable line, so
+
+        change in Commercial net = sum over categories of share x change in net
+
+    where a category's share is the fraction of it the Legacy report counts as
+    Commercial. This fits those shares, held between 0 and 1 because they are
+    fractions: left free they are only pinned down up to a constant wherever the
+    Non-Reportable line is small (the reportable categories then sum to nearly
+    zero), and an unconstrained fit reports 1.4 for a share.
+
+    Args:
+        frame: a `build_category_frame` frame (any index; the report date is read
+            from const.REPORT_DATE_XLS when present).
+        commercial_net: Legacy Commercial net position, indexed by report date.
+        weeks: the most recent this-many reports; None for the whole history.
+
+    Returns None with fewer than `min_weeks` shared reports. Otherwise a dict:
+
+        weeks, start, end   reports used and the dates they span
+        shares              {spec.key: share in [0, 1]} per reportable category
+        fit                 share of the squared Commercial moves the split explains
+        reliable            fit >= LEGACY_SHARE_MIN_FIT
+
+    Fitted on weekly CHANGES, never levels (docs/positioning-series-properties.md).
+    A share is an average over the window: 0.4 can be 40% of the category's firms
+    every week or all of them 40% of the time, and `fit` is what tells those apart.
+    Descriptive only; it says where positions are counted, not what price did.
+    """
+    specs = [s for s in present_categories(frame, report) if s.key != NONREPORTABLE_KEY]
+    if not specs or commercial_net is None:
+        return None
+    if const.REPORT_DATE_XLS in frame.columns:
+        dates = pd.to_datetime(frame[const.REPORT_DATE_XLS]).dt.tz_localize(None)
+    else:
+        dates = pd.Series(pd.to_datetime(frame.index), index=frame.index)
+    nets = frame[[net_col(s) for s in specs]].copy()
+    nets.index = pd.DatetimeIndex(dates.values)
+    comm = pd.Series(pd.to_numeric(commercial_net, errors="coerce").values,
+                     index=pd.to_datetime(commercial_net.index).tz_localize(None),
+                     name="_commercial")
+    comm = comm[~comm.index.duplicated(keep="last")]
+    nets = nets[~nets.index.duplicated(keep="last")]
+    joined = nets.join(comm, how="inner").sort_index().diff().dropna()
+    if weeks is not None:
+        joined = joined.iloc[-int(weeks):]
+    if len(joined) < min_weeks:
+        return None
+
+    x = joined[[net_col(s) for s in specs]].to_numpy(dtype=float)
+    y = joined["_commercial"].to_numpy(dtype=float)
+    total = float((y ** 2).sum())
+    if total == 0:
+        return None
+    shares, sse = _bounded_least_squares(x, y)
+    fit = 1.0 - sse / total
+    return {"weeks": len(joined), "start": joined.index[0], "end": joined.index[-1],
+            "shares": {s.key: float(b) for s, b in zip(specs, shares)},
+            "fit": fit, "reliable": bool(fit >= LEGACY_SHARE_MIN_FIT)}

@@ -419,3 +419,78 @@ def test_category_profile_describes_only_the_categories_the_market_has():
     assert swap.key not in profile["categories"]
     assert len(profile["categories"]) == 4
     assert swap.key not in profile["opposed"][:2]
+
+
+def _share_frame(n=300, seed=9):
+    """A TFF frame plus the Legacy Commercial line a known split would produce.
+
+    Dealers wholly Commercial, Asset Managers 40%, Leveraged Funds and Other
+    Reportable wholly Non-Commercial.
+    """
+    raw = _frame(categories.REPORT_TFF, n=n, seed=seed)
+    frame = categories.build_category_frame(raw, categories.REPORT_TFF, 26)
+    by_key = {s.key: s for s in categories.categories_for(categories.REPORT_TFF)}
+    commercial = (frame[categories.net_col(by_key["dealer"])]
+                  + 0.4 * frame[categories.net_col(by_key["asset_manager"])])
+    commercial.index = pd.to_datetime(frame[const.REPORT_DATE_XLS])
+    return frame, commercial
+
+
+def test_legacy_commercial_share_recovers_a_known_split():
+    frame, commercial = _share_frame()
+    got = categories.legacy_commercial_share(frame, commercial, categories.REPORT_TFF)
+
+    assert got["shares"] == pytest.approx(
+        {"dealer": 1.0, "asset_manager": 0.4, "leveraged": 0.0,
+         "other_reportable": 0.0}, abs=1e-6)
+    assert categories.NONREPORTABLE_KEY not in got["shares"]
+    assert got["fit"] == pytest.approx(1.0) and got["reliable"]
+    assert got["weeks"] == len(frame) - 1, "fitted on changes, so one report fewer"
+
+
+def test_legacy_commercial_share_keeps_every_share_a_fraction():
+    """An unconstrained fit can print 1.4 for a share; this one cannot."""
+    frame, commercial = _share_frame()
+    rng = np.random.default_rng(3)
+    noisy = commercial * 1.6 + rng.normal(0, 5_000, len(commercial)).cumsum()
+    got = categories.legacy_commercial_share(frame, noisy, categories.REPORT_TFF)
+
+    assert all(0.0 <= v <= 1.0 for v in got["shares"].values())
+    assert got["shares"]["dealer"] == pytest.approx(1.0)
+
+
+def test_legacy_commercial_share_uses_only_the_window_asked_for():
+    frame, commercial = _share_frame()
+    late = commercial.copy()
+    by_key = {s.key: s for s in categories.categories_for(categories.REPORT_TFF)}
+    lev = frame[categories.net_col(by_key["leveraged"])].to_numpy()
+    # Over the last 150 reports the leveraged funds move into Commercial as well.
+    late.iloc[-150:] = late.iloc[-150:].to_numpy() + (lev[-150:] - lev[-150])
+    whole = categories.legacy_commercial_share(frame, late, categories.REPORT_TFF)
+    recent = categories.legacy_commercial_share(frame, late, categories.REPORT_TFF,
+                                                weeks=120)
+
+    assert recent["weeks"] == 120
+    assert recent["shares"]["leveraged"] == pytest.approx(1.0, abs=1e-6)
+    assert 0.0 < whole["shares"]["leveraged"] < 1.0
+
+
+def test_legacy_commercial_share_declines_what_it_cannot_describe():
+    frame, commercial = _share_frame(n=80)
+    assert categories.legacy_commercial_share(
+        frame, commercial, categories.REPORT_TFF) is None
+    frame, commercial = _share_frame()
+    assert categories.legacy_commercial_share(
+        frame, commercial, categories.REPORT_TFF, weeks=50) is None
+    assert categories.legacy_commercial_share(frame, None, categories.REPORT_TFF) is None
+    flat = commercial * 0
+    assert categories.legacy_commercial_share(frame, flat, categories.REPORT_TFF) is None
+
+
+def test_legacy_commercial_share_flags_a_split_that_does_not_hold():
+    frame, commercial = _share_frame()
+    rng = np.random.default_rng(5)
+    unrelated = pd.Series(rng.normal(0, 20_000, len(commercial)).cumsum(),
+                          index=commercial.index)
+    got = categories.legacy_commercial_share(frame, unrelated, categories.REPORT_TFF)
+    assert got["fit"] < categories.LEGACY_SHARE_MIN_FIT and not got["reliable"]

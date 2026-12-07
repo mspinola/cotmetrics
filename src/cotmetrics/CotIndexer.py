@@ -1921,6 +1921,42 @@ class CotIndexer:
         frame.attrs = attrs
         return frame
 
+    @contracts.contracts_cached(16)
+    def get_legacy_commercial_shares(self, report, weeks=None):
+        """`categories.legacy_commercial_share` for every market that has `report`.
+
+        One row per market, in asset-class then name order: a list of dicts with
+        `name`, `symbol`, `asset_class` and the fields that function returns. A
+        market with too short a shared history is left out. Combined twins are
+        skipped: they are a second reading of a market already listed.
+
+        The Commercial line is the Legacy frame the rest of the app draws, read on
+        the same contracts as the category frame, so the two sides of the fit are
+        the same market.
+        """
+        rows = []
+        for asset_class in self.get_asset_classes():
+            for name in self.get_assets_for_asset_class(asset_class):
+                if self.is_combined_twin(name):
+                    continue
+                if report not in self.available_reports_for(name):
+                    continue
+                frame = self.get_category_data(name, report, with_price=False)
+                instrument = self.get_instrument_from_name(name)
+                base = CotIndexer.frame_for(instrument)
+                if frame is None or base is None or const.COMM_NET not in base.columns:
+                    continue
+                commercial = pd.Series(
+                    base[const.COMM_NET].values,
+                    index=pd.to_datetime(base[const.REPORT_DATE_XLS]).dt.tz_localize(None))
+                got = categories.legacy_commercial_share(
+                    frame, commercial, report, weeks=weeks)
+                if got is None:
+                    continue
+                rows.append({"name": name, "symbol": instrument.symbol,
+                             "asset_class": asset_class, **got})
+        return rows
+
     @contracts.contracts_cached(64)
     def get_commercial_flow_data(self, name):
         """The Legacy Commercial leg's weekly flow, for the Positioning Index strip.
