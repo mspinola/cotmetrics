@@ -14,6 +14,7 @@ import cotmetrics.constants as const
 import cotmetrics.contracts as contracts
 import cotmetrics.flow_roles as flow_roles
 import cotmetrics.flows as flows
+import cotmetrics.midweek as midweek
 import cotmetrics.models as models
 import cotmetrics.symbol_code_map as symbol_code_map
 import cotmetrics.utils as utils
@@ -1814,6 +1815,97 @@ class CotIndexer:
             result.attrs['basis'] = basis
             return result
 
+    def get_midweek_levels(self, name):
+        """The raw levels of the mid-week COT reports for one instrument.
+
+        The Monday snapshots cotdata's weekly read drops (see `cotmetrics.midweek`),
+        as a frame of their own: indexed by snapshot date, carrying
+        `midweek.LEVEL_COLUMNS`. That is COMM_NET, LARGE_NET and SMALL_NET in
+        contracts, OPEN_INTEREST in contracts, and COMM_PCT_OI, LARGE_PCT_OI and
+        SMALL_PCT_OI, each by the weekly frame's own arithmetic. Raw levels only. It
+        is read on the same listing as `frame_for`, so on E-mini contracts the marks
+        and the weekly series they sit on describe the same contract.
+
+        Always a frame, empty when there is nothing to show: before the cutover, for
+        an unknown name, or when the read fails. A failed read is logged and answered
+        empty rather than raised, because this is an extra drawn on top of a chart
+        that is complete without it.
+
+        Not cached: one local parquet read per call, and a cache here would need the
+        same store-fingerprint invalidation `refresh_if_stale` gives the weekly frame.
+        """
+        instrument = self.get_instrument_from_name(name)
+        if instrument is None:
+            return midweek.empty_levels()
+
+        import cotdata
+
+        code = self.get_instrument_code_from_name(name)
+        try:
+            every = cotdata.get_cot(code, cadence="all",
+                                    listing=CotIndexer.listing_for(instrument))
+        except Exception as e:
+            utils.cot_logger.warning(f"get_midweek_levels: load failed for {code}: {e}")
+            return midweek.empty_levels()
+        return midweek.midweek_levels(every)
+
+    def lookback_weeks(self, instrument, lookback):
+        """A lookback family ("26", "52", "CMR", "NPF") as weeks for one instrument.
+
+        "CMR" and "NPF" are the instrument's own windows from params.yaml; the rest
+        are looked up in the configured lookbacks, by week count or by name. An
+        unknown family falls through to the NPF window, as it always has here.
+        """
+        const.check_lookback(lookback)
+        weeks = instrument.npf_lookback
+        if lookback == "CMR":
+            weeks = instrument.cmr_lookback
+        elif not const.is_npf_lookback(lookback):
+            for lb_name, lb_weeks in self.lookbacks:
+                if str(lb_weeks) == str(lookback) or lb_name == lookback:
+                    weeks = lb_weeks
+                    break
+        return weeks
+
+    def get_midweek_index(self, name, lookback, basis=const.BASIS_RAW):
+        """The PROVISIONAL positioning index of the mid-week reports, one instrument.
+
+        Each Monday snapshot scored 0-100 inside the weekly window that precedes it
+        (`cotmetrics.midweek.provisional_index`), on the lookback and basis the
+        weekly aliases of `get_symbols_data` use, and under the same alias names
+        (COMMS_IDX, LRG_IDX, SML_IDX), indexed by snapshot date.
+
+        For drawing, marked provisional. It is not in `get_symbols_data`'s frame and
+        must not be merged into it: that frame feeds the setup masks and the signal
+        engine, which were validated on one snapshot a week.
+
+        Always a frame, empty when there is nothing to show, like `get_midweek_levels`.
+        """
+        if basis not in const.BASIS_CHOICES:
+            raise ValueError(f"unknown basis {basis!r}, expected one of {const.BASIS_CHOICES}")
+        normalized = basis == const.BASIS_OI_NORM
+        instrument = self.get_instrument_from_name(name)
+        df = CotIndexer.frame_for(instrument)
+        cols = midweek.NORM_COLUMNS if normalized else midweek.NET_COLUMNS
+        if df is None or any(c not in df.columns for c in cols):
+            return midweek.empty_index()
+        weeks = self.lookback_weeks(instrument, lookback)
+
+        import cotdata
+
+        code = self.get_instrument_code_from_name(name)
+        try:
+            every = cotdata.get_cot(code, cadence="all",
+                                    listing=CotIndexer.listing_for(instrument))
+        except Exception as e:
+            utils.cot_logger.warning(f"get_midweek_index: load failed for {code}: {e}")
+            return midweek.empty_index()
+        dates = pd.DatetimeIndex(pd.to_datetime(df[const.REPORT_DATE_XLS]))
+        if dates.tz is not None:
+            dates = dates.tz_localize(None)
+        weekly = df[list(cols)].set_axis(dates)
+        return midweek.midweek_index(every, weekly, weeks, normalized=normalized)
+
     def available_reports_for(self, name):
         """Which category reports this instrument has data for, in (disagg, tff) order.
 
@@ -1870,15 +1962,7 @@ class CotIndexer:
         if report not in self.available_reports_for(name):
             return None
 
-        const.check_lookback(lookback)
-        weeks = instrument.npf_lookback
-        if lookback == "CMR":
-            weeks = instrument.cmr_lookback
-        elif not const.is_npf_lookback(lookback):
-            for lb_name, lb_weeks in self.lookbacks:
-                if str(lb_weeks) == str(lookback) or lb_name == lookback:
-                    weeks = lb_weeks
-                    break
+        weeks = self.lookback_weeks(instrument, lookback)
         header = const.get_lookback_header_str([lookback, weeks])
 
         import cotdata
