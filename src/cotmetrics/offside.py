@@ -183,7 +183,7 @@ def weekly_marks(symbol: str, dates: pd.Index, *,
                  min_weeks: int = DEFAULT_MIN_WEEKS) -> pd.DataFrame:
     """The three price series a mark needs, on COT report dates.
 
-    ``price`` is the close as of the report Tuesday, which is what the position is
+    ``price`` is the close as of the report date, which is what the position is
     marked at. ``avg`` is the MEAN daily close across the report week, which is what new
     contracts are assumed to have been bought at: they arrived through the week, and
     marking a whole week's accumulation at one print is the larger of the two
