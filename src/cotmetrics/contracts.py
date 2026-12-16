@@ -31,6 +31,8 @@ import contextvars
 import functools
 from contextlib import contextmanager
 
+import cotmetrics.cadence as cadence
+
 EMINI = "emini"
 COMBINED = "combined"
 CHOICES = (EMINI, COMBINED)
@@ -85,7 +87,7 @@ def use_contracts(value: str | None):
 
 
 def contracts_cached(maxsize):
-    """lru_cache keyed on the resolved contracts as well as the arguments.
+    """lru_cache keyed on the resolved contracts and cadence as well as the arguments.
 
     The resolved value is part of the key, and the body runs inside ``use_contracts``
     for that value, so nested calls (get_commercial_flow_data -> get_category_data)
@@ -93,14 +95,17 @@ def contracts_cached(maxsize):
     """
     def deco(fn):
         @functools.lru_cache(maxsize=maxsize)
-        def cached(self, contracts, *args, **kwargs):
-            with use_contracts(contracts):
+        def cached(self, contracts, reports, *args, **kwargs):
+            with use_contracts(contracts), cadence.use_cadence(reports):
                 return fn(self, *args, **kwargs)
 
         @functools.wraps(fn)
         def wrapper(self, *args, contracts=None, **kwargs):
             resolved = _check(contracts) if contracts is not None else current_contracts()
-            return cached(self, resolved, *args, **kwargs)
+            # The index's own answer: LATEST is WEEKLY when the two hold the same reports
+            # (Friday to Wednesday), so both views share one entry instead of two copies.
+            which = getattr(self, "effective_cadence", cadence.current_cadence)()
+            return cached(self, resolved, which, *args, **kwargs)
 
         wrapper.cache_clear = cached.cache_clear
         wrapper.cache_info = cached.cache_info

@@ -9,6 +9,7 @@ import pandas as pd
 import yaml
 
 import cotmetrics as metrics
+import cotmetrics.cadence as cadence
 import cotmetrics.categories as categories
 import cotmetrics.constants as const
 import cotmetrics.contracts as contracts
@@ -240,6 +241,9 @@ class CotIndexer:
         # Reached through the properties below rather than assigned directly, so a
         # refresh can build a replacement off to the side and publish it in one bind.
         self._state = _IndexState()
+        # The LATEST cadence's own state, or None when it would be the same as _state:
+        # no Monday report waiting or kept, or a process that never asked for it.
+        self._latest = None
         self.role_config = {}
         self.lookbacks = []
         self.years = []
@@ -249,19 +253,40 @@ class CotIndexer:
         self.load_instruments()
         self.load_lookbacks()
 
-        if self.try_load_from_cache():
-            utils.cot_logger.info("CotIndexer: Loaded instruments from Parquet cache!")
-        else:
-            utils.cot_logger.warning("CotIndexer: Cache missing or stale. Running full indexing and calculation rebuild...")
-            self.populate_instruments()
-            self.calculate_weekly_data()
-            self.export_cot_data_to_csv()
-            self.export_weekly_summary_results_to_csv()
-            self.export_real_test_data_to_csv()
-        self._attach_contract_frames()
+        # WEEKLY whatever the caller is on. The first get_indexer() can come from a request
+        # reading LATEST, and this load writes the parquet cache other processes share.
+        with cadence.use_cadence(cadence.WEEKLY):
+            if self.try_load_from_cache():
+                utils.cot_logger.info("CotIndexer: Loaded instruments from Parquet cache!")
+            else:
+                utils.cot_logger.warning("CotIndexer: Cache missing or stale. Running full indexing and calculation rebuild...")
+                self.populate_instruments()
+                self.calculate_weekly_data()
+                self.export_cot_data_to_csv()
+                self.export_weekly_summary_results_to_csv()
+                self.export_real_test_data_to_csv()
+            self._attach_contract_frames()
+        self._latest = self._build_latest_state()
         # The daily options fetch is NOT run here — constructing/importing the
         # indexer must not trigger live network I/O. The app calls
         # core.indexer.boot_options_update() explicitly at startup instead.
+
+    def _view(self):
+        """The state the current cadence reads: the weekly one unless LATEST is asked for
+        and differs. `getattr` because tests and older pickles build without __init__."""
+        if cadence.current_cadence() == cadence.LATEST:
+            latest = getattr(self, "_latest", None)
+            if latest is not None:
+                return latest
+        return self._state
+
+    def effective_cadence(self):
+        """The cadence this index will actually answer on: WEEKLY when LATEST has nothing
+        of its own to show."""
+        if (cadence.current_cadence() == cadence.LATEST
+                and getattr(self, "_latest", None) is not None):
+            return cadence.LATEST
+        return cadence.WEEKLY
 
     # Read-only views onto the current state. Every existing `self.instruments[...]`
     # call site keeps working unchanged, including the ones that mutate the dict in
@@ -269,15 +294,15 @@ class CotIndexer:
     # from under a reader, which is the whole point.
     @property
     def instruments(self):
-        return self._state.instruments
+        return self._view().instruments
 
     @property
     def supported_instruments(self):
-        return self._state.supported_instruments
+        return self._view().supported_instruments
 
     @property
     def asset_class_map(self):
-        return self._state.asset_class_map
+        return self._view().asset_class_map
 
     def load_years(self):
         with open(self.params_dir, 'r') as yf:
@@ -338,10 +363,9 @@ class CotIndexer:
     def _load_raw_cot(self, columns=None) -> pd.DataFrame:
         """Raw weekly COT (Legacy schema, Report_Date as a column) from the cotdata
         store, one per-code table per supported instrument, concatenated."""
-        import cotdata
         frames = []
         for code in self.supported_instruments:
-            cdf = cotdata.get_cot(code)
+            cdf = cadence.read_cot(code)
             if cdf is not None and not cdf.empty:
                 frames.append(cdf.reset_index())  # Report_Date index → column
         if frames:
@@ -629,10 +653,9 @@ class CotIndexer:
         instrument's legacy frame, keyed on report date. Commodities gain MM_*_POS_XLS;
         financials (no disaggregated report) are left untouched — the concentration code
         downstream guards on column presence, so those simply get no MM signal."""
-        import cotdata
         inst = self.instruments[instrument_code]
         try:
-            dg = cotdata.get_cot(instrument_code, report="disagg")
+            dg = cadence.read_cot(instrument_code, report="disagg")
         except Exception as e:
             utils.cot_logger.warning(f"_attach_disagg_mm: disagg load failed for {instrument_code}: {e}")
             return
@@ -663,10 +686,9 @@ class CotIndexer:
         """Left-join TFF Leveraged-Funds positions + trader counts onto a financial
         instrument's frame, keyed on report date. Mirror of _attach_disagg_mm for the
         disjoint financial universe; commodities have no TFF report and are untouched."""
-        import cotdata
         inst = self.instruments[instrument_code]
         try:
-            tf = cotdata.get_cot(instrument_code, report="tff")
+            tf = cadence.read_cot(instrument_code, report="tff")
         except Exception as e:
             utils.cot_logger.warning(f"_attach_tff_lev: tff load failed for {instrument_code}: {e}")
             return
@@ -714,8 +736,7 @@ class CotIndexer:
         then _derive_metrics runs on the result, so no derived column is carried over.
         """
         if read_cot is None:
-            import cotdata
-            read_cot = cotdata.get_cot
+            read_cot = cadence.read_cot
         keep_cols = {const.REPORT_DATE_XLS, const.CONTRACT_CODE_XLS}
 
         def naive(index):
@@ -965,6 +986,17 @@ class CotIndexer:
         # Return a defragmented dataframe
         return df.copy()
 
+    #: False only on the LATEST builder. See _build_latest_state.
+    _cache_writes = True
+
+    def _save_cache(self, df, cache_path, stamp=False):
+        """Write one market's parquet cache, unless this build must not touch it."""
+        if not self._cache_writes:
+            return
+        _write_cache_atomic(df, cache_path)
+        if stamp:
+            self._stamp_cache_schema()
+
     def retrieve_report_date_closing_prices(self, instrument, years, force_refresh=False, price_data=None):
         os.makedirs(const.CACHE_DIR, exist_ok=True)
 
@@ -1118,8 +1150,7 @@ class CotIndexer:
 
                 utils.cot_logger.info(f"Integrated Weekly OHLC prices for {symbol}")
                 # Save to local cache
-                _write_cache_atomic(instrument.df, cache_path)
-                self._stamp_cache_schema()
+                self._save_cache(instrument.df, cache_path, stamp=True)
                 return instrument.df
 
             else:
@@ -1150,8 +1181,7 @@ class CotIndexer:
                 df[const.LOW_PRICE] = 0
                 df[const.CLOSING_PRICE] = 0
                 # Save to local cache if no fallback exists
-                _write_cache_atomic(instrument.df, cache_path)
-                self._stamp_cache_schema()
+                self._save_cache(instrument.df, cache_path, stamp=True)
                 return instrument.df
 
     def _derive_metrics(self, inst_obj, df):
@@ -1228,7 +1258,7 @@ class CotIndexer:
 
             # Save the final calculated DataFrame to Parquet cache
             cache_path = os.path.join(const.CACHE_DIR, f"{self.instruments[instrument].symbol}.parquet")
-            _write_cache_atomic(self.instruments[instrument].df, cache_path)
+            self._save_cache(self.instruments[instrument].df, cache_path)
 
 
 
@@ -1593,10 +1623,13 @@ class CotIndexer:
             else:
                 utils.cot_logger.warning(f"New database data detected ({current_db_time}). Rebuilding index.")
             new_state = self._build_state()
+            new_latest = self._build_latest_state()
 
             # Publish. One rebind of one reference, so a reader either sees the whole
-            # old week or the whole new one.
+            # old week or the whole new one. The two cadences are separate references,
+            # but a reader uses one or the other, never both at once.
             self._state = new_state
+            self._latest = new_latest
 
             # Only now drop the memoized frames, which are the old week's. Clearing
             # BEFORE the build (as this used to) would have refilled them from the old
@@ -1646,13 +1679,56 @@ class CotIndexer:
         rather than freshness. It would happily load the very parquet cache this rebuild
         exists to replace.
         """
-        builder = copy.copy(self)
-        builder._state = _IndexState()
-        builder.load_instruments()
-        builder.populate_instruments()
-        builder.calculate_weekly_data()
-        builder._attach_contract_frames()
-        return builder._state
+        with cadence.use_cadence(cadence.WEEKLY):
+            builder = copy.copy(self)
+            builder._state = _IndexState()
+            builder.load_instruments()
+            builder.populate_instruments()
+            builder.calculate_weekly_data()
+            builder._attach_contract_frames()
+            return builder._state
+
+    def _build_latest_state(self):
+        """The LATEST cadence's _IndexState, or None when _state already is the answer.
+
+        The same pipeline as _build_state on the same raw reads, so the two cannot differ
+        in anything but which reports are in them. Two differences, both about the parquet
+        cache. It is never WRITTEN (`_cache_writes`): other processes read that directory,
+        livebook among them, and it holds the weekly series. And it is never served from
+        (`force_refresh`), because prices there stop at the last weekly report.
+
+        A failure is logged and answered None, which serves the weekly index: this view is
+        an addition, and must not be able to take down the one everything else depends on.
+        """
+        if not cadence.latest_enabled():
+            return None
+        try:
+            with cadence.use_cadence(cadence.LATEST):
+                if not self._latest_differs():
+                    return None
+                builder = copy.copy(self)
+                builder._state = _IndexState()
+                builder._latest = None
+                builder._cache_writes = False
+                builder.load_instruments()
+                builder.populate_instruments()
+                builder.calculate_weekly_data(force_refresh=True)
+                builder._attach_contract_frames()
+                return builder._state
+        except Exception as e:
+            utils.cot_logger.error(
+                f"_build_latest_state: {e}. Serving the weekly index instead.")
+            return None
+
+    def _latest_differs(self):
+        """Is any market's newest-report series not its weekly one?"""
+        import cotdata
+
+        for code in self._state.supported_instruments:
+            latest = cadence.latest_rows(cotdata.get_cot(code, cadence="all"))
+            if latest is not None and not latest.index.equals(cotdata.get_cot(code).index):
+                return True
+        return False
 
     # Sized to hold the whole board rather than a round number: 42 instruments x 2 bases
     # x 3 lookbacks = 252 distinct keys. At the previous 128 a single flip of the Home
@@ -1663,6 +1739,11 @@ class CotIndexer:
     # built column by column (432 x 242, ~2.9MB deep), so a fully populated cache is
     # ~730MB resident. Raising this further without re-measuring that number is how the
     # server box runs out of RAM.
+    #
+    # Two cadences can be on show at once (cadence.py), so a process that enabled LATEST
+    # can hold twice as many live keys. Left at 256 on purpose: the memory above is the
+    # binding limit, nearly every visitor is on one of the two, and an eviction costs one
+    # frame's rebuild.
     @contracts.contracts_cached(256)
     def get_symbols_data(self, name, lookback, basis=const.BASIS_RAW):
         """Weekly frame for one instrument, with the generic alias columns the UI and
@@ -1845,7 +1926,7 @@ class CotIndexer:
         except Exception as e:
             utils.cot_logger.warning(f"get_midweek_levels: load failed for {code}: {e}")
             return midweek.empty_levels()
-        return midweek.midweek_levels(every)
+        return self._not_charted(midweek.midweek_levels(every), instrument)
 
     def lookback_weeks(self, instrument, lookback):
         """A lookback family ("26", "52", "CMR", "NPF") as weeks for one instrument.
@@ -1902,7 +1983,23 @@ class CotIndexer:
         if dates.tz is not None:
             dates = dates.tz_localize(None)
         weekly = df[list(cols)].set_axis(dates)
-        return midweek.midweek_index(every, weekly, weeks, normalized=normalized)
+        return self._not_charted(
+            midweek.midweek_index(every, weekly, weeks, normalized=normalized), instrument)
+
+    @staticmethod
+    def _not_charted(snapshots, instrument):
+        """Mid-week snapshots that are not already rows of the frame being read.
+
+        On the WEEKLY cadence that is all of them. On LATEST the newest one usually IS the
+        last row, and marking it as an extra beside itself would draw it twice.
+        """
+        df = CotIndexer.frame_for(instrument)
+        if df is None or snapshots.empty:
+            return snapshots
+        charted = pd.DatetimeIndex(pd.to_datetime(df[const.REPORT_DATE_XLS]))
+        if charted.tz is not None:
+            charted = charted.tz_localize(None)
+        return snapshots[~snapshots.index.isin(charted)]
 
     def available_reports_for(self, name):
         """Which category reports this instrument has data for, in (disagg, tff) order.
@@ -1963,11 +2060,9 @@ class CotIndexer:
         weeks = self.lookback_weeks(instrument, lookback)
         header = const.get_lookback_header_str([lookback, weeks])
 
-        import cotdata
-
         code = self.get_instrument_code_from_name(name)
         try:
-            raw = cotdata.get_cot(code, report=report, listing=CotIndexer.listing_for(instrument))
+            raw = cadence.read_cot(code, report=report, listing=CotIndexer.listing_for(instrument))
         except Exception as e:
             utils.cot_logger.warning(
                 f"get_category_data: {report} load failed for {code}: {e}")
