@@ -16,6 +16,7 @@ import cotmetrics.flow_roles as flow_roles
 import cotmetrics.flows as flows
 import cotmetrics.midweek as midweek
 import cotmetrics.models as models
+import cotmetrics.report_prices as report_prices
 import cotmetrics.symbol_code_map as symbol_code_map
 import cotmetrics.utils as utils
 from cotmetrics.database import cotDatabase
@@ -1064,13 +1065,10 @@ class CotIndexer:
                 price_df.index = pd.to_datetime(price_df.index).tz_localize(
                     None).astype('datetime64[ns]')
 
-                # Aggregate daily data into true weekly bars ending on Tuesdays (COT Report Day)
-                weekly_price_df = price_df.resample('W-TUE').agg({
-                    'Open': 'first',
-                    'High': 'max',
-                    'Low': 'min',
-                    'Close': 'last'
-                })
+                # Aggregate daily data into weekly bars ending on the COT report day: a
+                # Tuesday through 2026-12-08, the report's own date since.
+                weekly_price_df = report_prices.weekly_bars(
+                    price_df, df[const.REPORT_DATE_XLS])
 
                 # OHLC Repair
                 weekly_price_df['Open'] = weekly_price_df['Open'].fillna(weekly_price_df['Close'])
