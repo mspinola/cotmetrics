@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cotmetrics"
-version = "0.24.0"
+version = "0.24.1"
 description = "Turn raw COT data into positioning metrics and trading signals (positioning index, concentration/clustering/position-size, reversal signals)."
 readme = "README.md"
 license = { text = "MIT" }
@@ -25,7 +25,11 @@ dependencies = [
     "pytz",
     "requests>=2.28",       # legacy CFTC ETL (cotmetrics.etl)
     "xlrd>=2.0",            # legacy CFTC dea_fut_xls are .xls
-    "cotdata>=0.5.0",       # COT positioning; editable in the workspace: -e ../cotdata
+    # FLOOR 0.6.0, a correctness floor: CotIndexer, cadence and midweek call
+    # get_cot(..., cadence="all"), which cotdata added in 0.6.0. 0.24.0 shipped with
+    # >=0.5.0 here, so a pip install could resolve a cotdata that raises TypeError on
+    # those calls; editable workspace installs never saw it.
+    "cotdata>=0.6.0",       # COT positioning; editable in the workspace: -e ../cotdata
     # Daily bars (ADR-0007 moved them out of cotdata); editable: -e ../marketdata.
     # The DISTRIBUTION is crucible-marketdata because `marketdata` on PyPI is an
     # unrelated abandoned project; the IMPORT is still `marketdata`.
