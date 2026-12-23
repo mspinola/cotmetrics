@@ -204,3 +204,68 @@ def test_no_mid_week_report_is_an_empty_index():
     every = legacy(TUESDAYS, np.arange(len(TUESDAYS)))
     got = midweek.every_report_index(every, 26)
     assert got.empty and tuple(got.columns) == midweek.INDEX_COLUMNS
+
+
+# ── the range itself, for a caller that has to agree with the index ───────────
+
+@pytest.mark.parametrize("weeks", [8, 26, 52])
+def test_with_nothing_superseded_the_range_is_the_row_count_window(weeks):
+    dates, values = one_a_week()
+    s = series(dates, values)
+    lo, hi = indicators.every_report_range(s, None, weeks)
+    roll = s.rolling(weeks + 1, min_periods=weeks + 1)
+    pd.testing.assert_series_equal(lo, roll.min())
+    pd.testing.assert_series_equal(hi, roll.max())
+    pd.testing.assert_series_equal(
+        indicators.every_report_range_index(s, None, weeks),
+        indicators.calculate_range_index(s, window=weeks + 1))
+    # An empty frame's column is "nothing superseded" too, not "score by the calendar".
+    again, _ = indicators.every_report_range(s, series([], []), weeks)
+    pd.testing.assert_series_equal(again, lo)
+
+
+def test_the_range_takes_in_a_replaced_monday_and_only_from_the_cutover():
+    dates, values = one_a_week()
+    s = series(dates, values)
+    monday = series([D("2026-12-14")], [100.0])
+    lo, hi = indicators.every_report_range(s, monday, 8)
+    plain_lo, plain_hi = indicators.every_report_range(s, None, 8)
+    assert lo.iloc[-1] == 100.0 and plain_lo.iloc[-1] > 100.0
+    pd.testing.assert_series_equal(lo.iloc[:-1], plain_lo.iloc[:-1])
+    # The high is the calendar window's, 10-21 on: the Tuesday 8 weeks and a day back is out.
+    assert hi.iloc[-1] == s[D("2026-10-27"):].max()
+
+
+@pytest.mark.parametrize("weeks", [8, 26, 52])
+def test_the_range_index_rounds_to_the_frames_own_index(weeks):
+    """One window, two spellings: `every_report_range_pct` fills the frame's column and
+    `every_report_range_index` serves a page building its own table."""
+    rng = np.random.default_rng(5)
+    dates = pd.DatetimeIndex(list(TUESDAYS) + [D("2026-12-16"), D("2026-12-23")])
+    values = pd.Series(rng.integers(-9000, 9000, len(dates)).astype(float))
+    mondays = series([D("2026-12-14"), D("2026-12-21")], [-20000.0, 20000.0])
+    column = indicators.every_report_range_pct(
+        indicators.rolling_cot_index(values, weeks), dates, values, mondays, weeks, SINCE)
+    table = indicators.every_report_range_index(series(dates, values), mondays, weeks)
+    np.testing.assert_array_equal(table.round().to_numpy()[weeks:], column.to_numpy()[weeks:])
+    assert table.iloc[:weeks].isna().all()
+
+
+def test_whole_history_counts_the_replaced_reports_and_keeps_its_floor():
+    dates, values = one_a_week()
+    s = series(dates, values)
+    monday = series([D("2026-12-14")], [100.0])
+    lo, hi = indicators.every_report_range(s, monday, None, min_periods=20)
+    assert lo.iloc[:19].isna().all() and lo.iloc[19] == s.iloc[:20].min()
+    assert lo.iloc[-1] == 100.0 and hi.iloc[-1] == s.max()
+    assert lo.iloc[-2] == s.iloc[:-1].min()
+    plain = indicators.calculate_range_index(s, window=len(s), min_periods=20)
+    pd.testing.assert_series_equal(
+        indicators.every_report_range_index(s, None, None, min_periods=20), plain)
+
+
+def test_a_range_that_does_not_reach_back_is_missing_not_short():
+    dates = pd.DatetimeIndex(list(TUESDAYS[-5:]) + [D("2026-12-16")])
+    s = series(dates, np.arange(6.0))
+    lo, _ = indicators.every_report_range(s, series([D("2026-12-14")], [-1.0]), 8)
+    assert lo.isna().all()

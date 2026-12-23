@@ -438,6 +438,80 @@ def every_report_range_pct(base, dates, values, superseded, lb_weeks, since, zer
     return pd.Series(out, index=base.index)
 
 
+def every_report_range(values, superseded, weeks, since=None, min_periods=None):
+    """The low and high each row of a one-report-a-week series is ranged against.
+
+    The window behind the frame's own 0-100 indexes, in the units of the series, for
+    anything that has to agree with them: a band drawn behind the positions, or a
+    second index over a window the frame does not carry. Same rule as
+    ``every_report_range_pct``, stated once more because that one returns the score and
+    this one the range.
+
+    ``values`` is the series by report date. ``weeks`` is the lookback; None is the whole
+    history up to each row. ``superseded`` is the same quantity for the reports the
+    series' rows replaced, by date (``CotIndexer.get_superseded_levels``).
+
+    With ``superseded`` None or empty this is the row-count window, ``weeks + 1`` rows
+    and as many required (``min_periods`` overrides the requirement, and is the floor
+    of the whole-history form). Given, rows dated on or after ``since`` (the first
+    twice-weekly report when None) are ranged over every report in the ``weeks * 7``
+    days ending on their own date, the superseded ones included, and are NaN where the
+    reports do not reach back that far. Earlier rows are the row-count window either
+    way, so history is not restated.
+
+    Returns ``(low, high)``, two Series on ``values``' index.
+    """
+    when = pd.DatetimeIndex(values.index)
+    if when.tz is not None:
+        when = when.tz_localize(None)
+    s = pd.Series(np.asarray(values, dtype=float), index=when)
+    if weeks is None:
+        need = 1 if min_periods is None else int(min_periods)
+        roll = s.expanding(min_periods=need)
+    else:
+        window = int(weeks) + 1
+        need = window if min_periods is None else int(min_periods)
+        roll = s.rolling(window=window, min_periods=need)
+    lo, hi = roll.min(), roll.max()
+
+    if superseded is not None and len(superseded):
+        if since is None:
+            from cotdata.cot import SEMIWEEKLY_FROM as since
+        late = np.asarray(when >= since)
+        if late.any():
+            extra = pd.Series(np.asarray(superseded, dtype=float),
+                              index=pd.DatetimeIndex(superseded.index))
+            union = pd.concat([s, extra[~extra.index.isin(when)]])
+            union = union[~union.index.duplicated(keep="first")].sort_index()
+            if weeks is None:
+                every = union.expanding(min_periods=1)
+                enough = np.asarray(s.notna().cumsum() >= need)
+            else:
+                span = pd.Timedelta(days=7 * int(weeks))
+                every = union.rolling(span, closed="both", min_periods=1)
+                enough = np.asarray(when - span >= union.index[0])
+            for edge, scored in ((lo, every.min()), (hi, every.max())):
+                wide = scored.reindex(when).to_numpy()
+                edge[late] = np.where(enough, wide, np.nan)[late]
+
+    return lo.set_axis(values.index), hi.set_axis(values.index)
+
+
+def every_report_range_index(values, superseded, weeks, since=None, min_periods=None):
+    """``calculate_range_index`` on the window ``every_report_range`` describes.
+
+    Unrounded, and NaN on a flat window, as ``calculate_range_index`` is. With no
+    superseded reports it IS ``calculate_range_index(values, weeks + 1, min_periods)``.
+    With them, a row from the first twice-weekly report on rounds to the frame's own
+    index column for the same lookback (``process_lookback``), which is the point: a
+    page that builds its own multi-window table reads the same number the frame prints.
+    """
+    lo, hi = every_report_range(values, superseded, weeks, since=since,
+                                min_periods=min_periods)
+    span = hi - lo
+    return (values.astype(float) - lo) / span.where(span > 0) * 100
+
+
 # ── Breadth zones and regimes (vendor-published series, published cutoffs) ─────────────
 #
 # These classify daily breadth series that marketdata's ``series`` domain carries from

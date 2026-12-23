@@ -2002,6 +2002,32 @@ class CotIndexer:
             return midweek.empty_levels()
         return self._not_charted(midweek.midweek_levels(every), instrument)
 
+    def get_superseded_levels(self, name):
+        """The reports `get_symbols_data`'s rows replaced, as the range indexes read them.
+
+        On the LATEST cadence a week's Monday snapshot stops being a row once Friday's
+        report is in, and the frame's 0-100 indexes go on counting it (see
+        `process_lookback`). This is that set, for a caller that has to agree with those
+        indexes on a window the frame does not carry: by report date, with the net
+        (`midweek.NET_COLUMNS`), OI-normalized (`NORM_COLUMNS`) and percent-of-OI
+        (`PCT_COLUMNS`) columns, on the same listing as `frame_for`. Hand a column of it
+        to `indicators.every_report_range` or `every_report_range_index`.
+
+        None when the frame was scored on its own rows alone, and passing None on is
+        what keeps a caller on that same window: the WEEKLY cadence, a week with nothing
+        replaced yet, an unknown name, or a failed read (logged, as in the build).
+
+        Not cached, for `get_midweek_levels`' reason.
+        """
+        if self.effective_cadence() != cadence.LATEST:
+            return None
+        instrument = self.get_instrument_from_name(name)
+        df = CotIndexer.frame_for(instrument)
+        if df is None or const.REPORT_DATE_XLS not in df.columns:
+            return None
+        return self._superseded_inputs(instrument, df,
+                                       listing=CotIndexer.listing_for(instrument))
+
     def lookback_weeks(self, instrument, lookback):
         """A lookback family ("26", "52", "CMR", "NPF") as weeks for one instrument.
 

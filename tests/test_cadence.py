@@ -7,6 +7,8 @@ import pytest
 
 import cotmetrics.cadence as cadence
 import cotmetrics.constants as const
+import cotmetrics.indicators as indicators
+import cotmetrics.midweek as midweek
 from cotmetrics.CotIndexer import CotIndexer
 
 cot = pytest.importorskip("cotdata.cot")
@@ -228,6 +230,45 @@ def test_a_failed_read_of_the_replaced_reports_scores_the_rows_alone(store, monk
     monkeypatch.setattr(CotIndexer, "_superseded_inputs", lambda *a, **k: None)
     ix = store.build()
     pd.testing.assert_frame_equal(newest(ix, cadence.LATEST), newest(ix, cadence.WEEKLY))
+
+
+def test_the_replaced_reports_are_served_only_where_the_index_counted_them(store):
+    ix = store.build()
+    # Monday is the newest row and nothing has been replaced: the frame scored its rows alone.
+    with cadence.use_cadence(cadence.LATEST):
+        assert ix.get_superseded_levels("Gold") is None
+    store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
+    assert ix.refresh_if_stale()
+    assert ix.get_superseded_levels("Gold") is None, "WEEKLY is one report a week"
+    with cadence.use_cadence(cadence.LATEST):
+        extra = ix.get_superseded_levels("Gold")
+        assert ix.get_superseded_levels("No Such Market") is None
+    assert list(extra.index) == [D("2026-12-14")]
+    for cols in (midweek.NET_COLUMNS, midweek.NORM_COLUMNS, midweek.PCT_COLUMNS):
+        assert set(cols) <= set(extra.columns)
+
+
+@pytest.mark.parametrize("basis, column, alias", [
+    (const.BASIS_RAW, const.COMM_NET, const.COMMS_IDX),
+    (const.BASIS_RAW, const.SMALL_NET, const.SML_IDX),
+    (const.BASIS_OI_NORM, const.COMM_NET_NORM, const.COMMS_IDX),
+])
+@pytest.mark.parametrize("lookback, weeks", [("26", 26), ("52", 52)])
+@pytest.mark.parametrize("which", cadence.CHOICES)
+def test_a_table_built_from_the_served_window_reads_what_the_frame_prints(
+        store, which, lookback, weeks, basis, column, alias):
+    """What a page does that carries more windows than the frame: the frame's own net
+    column, the replaced reports, and `every_report_range_index`."""
+    store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
+    ix = store.build()
+    with cadence.use_cadence(which):
+        df = ix.get_symbols_data("Gold", lookback, basis)
+        extra = ix.get_superseded_levels("Gold")
+    table = indicators.every_report_range_index(
+        df[column], None if extra is None else extra[column], weeks)
+    assert table.round().iloc[-1] == df[alias].iloc[-1]
+    np.testing.assert_array_equal(table.round().to_numpy()[weeks:],
+                                  df[alias].to_numpy()[weeks:])
 
 
 def test_no_mid_week_mark_beside_a_row_that_is_already_the_snapshot(store):
