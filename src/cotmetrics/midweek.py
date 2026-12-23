@@ -23,6 +23,11 @@ Friday. It exists to be DRAWN, marked provisional. It must not reach a setup mas
 a signal, a table of record or an email, and nothing here writes it into the
 weekly frame, which is how it would get there by accident.
 
+That paragraph is the WEEKLY cadence, where the weekly frame is one row a week on
+row-count windows. A viewer on the LATEST cadence (`cotmetrics.cadence`) scores its
+own rows on every report in the window, and reads a Monday snapshot back the same
+way through `every_report_index`.
+
 "Mid-week" is defined by cotdata, not here: a row is mid-week exactly when
 `cotdata.cot.weekly_view` drops it. Deriving it as a set difference means the two
 packages cannot disagree about which rows are weekly, including across the dated
@@ -35,7 +40,7 @@ import numpy as np
 import pandas as pd
 
 import cotmetrics.constants as const
-from cotmetrics.indicators import rolling_cot_index
+from cotmetrics.indicators import calendar_range_pct, rolling_cot_index
 
 #: The three Legacy groups, as (net column, long column, short column). The same
 #: subtraction `CotIndexer._derive_metrics` makes for the weekly frame, named once
@@ -218,4 +223,31 @@ def midweek_index(every, weekly, weeks, normalized=False):
     out = pd.DataFrame(index=pd.DatetimeIndex(snaps.index).rename(const.DATE))
     for alias, col in zip(INDEX_COLUMNS, NORM_COLUMNS if normalized else NET_COLUMNS):
         out[alias] = provisional_index(weekly[col], snaps[col], weeks).to_numpy()
+    return out
+
+
+def every_report_index(every, weeks, normalized=False):
+    """The positioning index of every mid-week report, scored on EVERY report.
+
+    The LATEST cadence's form of `midweek_index`. There the weekly frame's own rows
+    are scored against every report in the lookback's calendar span
+    (`indicators.calendar_range_pct`), so a Monday snapshot is too: its window is the
+    `weeks * 7` days ending on it, earlier Monday snapshots included. It is the number
+    a one-row-a-week frame printed while that Monday was its newest row.
+
+    Same shape as `midweek_index`: `INDEX_COLUMNS` by snapshot date, empty when there
+    is no mid-week report.
+    """
+    rows = midweek_rows(every)
+    if rows is None or rows.empty:
+        return empty_index()
+    idx = pd.DatetimeIndex(every.index)
+    if idx.tz is not None:
+        every = every.set_axis(idx.tz_localize(None))
+    every = every.sort_index()
+    every = every[~every.index.duplicated(keep="last")]
+    series = normalized_positions(every) if normalized else net_positions(every)
+    out = pd.DataFrame(index=pd.DatetimeIndex(rows.index).rename(const.DATE))
+    for alias, col in zip(INDEX_COLUMNS, NORM_COLUMNS if normalized else NET_COLUMNS):
+        out[alias] = calendar_range_pct(series[col], weeks).reindex(rows.index).to_numpy()
     return out

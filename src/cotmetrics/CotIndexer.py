@@ -778,7 +778,7 @@ class CotIndexer:
             else:
                 base[[c for c in lev_cols if c in base.columns]] = float("nan")
 
-        return self._derive_metrics(inst_obj, base).copy()
+        return self._derive_metrics(inst_obj, base, listing="primary").copy()
 
     def _attach_contract_frames(self):
         """Build the E-mini frame of every market that has one (has_listing_frames).
@@ -856,7 +856,29 @@ class CotIndexer:
         return df.assign(**copies)
 
     @staticmethod
-    def process_lookback(lookback, symbol, df):
+    def process_lookback(lookback, symbol, df, superseded=None):
+        """Every column of one lookback family.
+
+        `superseded` is None everywhere but the LATEST cadence (see
+        `_superseded_inputs`), and None is the row-count window this has always been.
+        Given, the 0-100 range indexes (the positioning index on both bases, WILLCO,
+        the 3-year and sentiment indexes) score their rows from the first twice-weekly
+        report on against EVERY report in the lookback's calendar span, the replaced
+        Monday snapshots included (`indicators.every_report_range_pct`). The z-scores,
+        the Spearman columns and the strain and divergence ratios stay on one row a
+        week: a mean, a deviation and a rank correlation weight their observations, so
+        two a week in the recent half of a window would change what they measure, where
+        a range only asks for the high and the low.
+        """
+        def score(column, weeks, fn=metrics.rolling_cot_index, zero_nan=True):
+            base = fn(df[column], weeks)
+            if superseded is None or column not in superseded.columns:
+                return base
+            from cotdata.cot import SEMIWEEKLY_FROM
+            return metrics.every_report_range_pct(
+                base, df[const.REPORT_DATE_XLS], df[column], superseded[column], weeks,
+                SEMIWEEKLY_FROM, zero_nan=zero_nan)
+
         idx_col_header_name = const.get_lookback_header_str(lookback) + const.IDX
         COMM_IDX = const.COMM + idx_col_header_name
         LRG_IDX = const.LARGE + idx_col_header_name
@@ -877,13 +899,13 @@ class CotIndexer:
         # stands between a Friday release and the weekly email. Identical output; see
         # indicators.rolling_cot_index.
         lb_weeks = lookback[1]
-        df[COMM_IDX] = metrics.rolling_cot_index(df[const.COMM_NET], lb_weeks)
-        df[LRG_IDX] = metrics.rolling_cot_index(df[const.LARGE_NET], lb_weeks)
-        df[SML_IDX] = metrics.rolling_cot_index(df[const.SMALL_NET], lb_weeks)
-        df[COMM_NORM_IDX] = metrics.rolling_cot_index(df[const.COMM_NET_NORM], lb_weeks)
-        df[LRG_NORM_IDX] = metrics.rolling_cot_index(df[const.LARGE_NET_NORM], lb_weeks)
-        df[SML_NORM_IDX] = metrics.rolling_cot_index(df[const.SMALL_NET_NORM], lb_weeks)
-        df[WILLCO] = metrics.rolling_willco(df[const.COMM_PCT_OI], lb_weeks)
+        df[COMM_IDX] = score(const.COMM_NET, lb_weeks)
+        df[LRG_IDX] = score(const.LARGE_NET, lb_weeks)
+        df[SML_IDX] = score(const.SMALL_NET, lb_weeks)
+        df[COMM_NORM_IDX] = score(const.COMM_NET_NORM, lb_weeks)
+        df[LRG_NORM_IDX] = score(const.LARGE_NET_NORM, lb_weeks)
+        df[SML_NORM_IDX] = score(const.SMALL_NET_NORM, lb_weeks)
+        df[WILLCO] = score(const.COMM_PCT_OI, lb_weeks, fn=metrics.rolling_willco, zero_nan=False)
 
         # Calculate Liquidity Strain Ratio and the Price Hedging Divergence over the entire series directly
         df[LIQUIDITY_STRAIN] = metrics.calculate_liquidity_strain_ratio_index(df[const.COMM_NET], df[const.LARGE_NET], lb_weeks)
@@ -893,11 +915,11 @@ class CotIndexer:
             df[PRICE_HEDGING_DIV] = 0.0
 
         three_year_lb_weeks = 52 * 3
-        df[const.COMM_3Y_IDX] = metrics.rolling_cot_index(df[const.COMM_NET], three_year_lb_weeks)
-        df[const.COMM_3Y_IDX_NORM] = metrics.rolling_cot_index(df[const.COMM_NET_NORM], three_year_lb_weeks)
+        df[const.COMM_3Y_IDX] = score(const.COMM_NET, three_year_lb_weeks)
+        df[const.COMM_3Y_IDX_NORM] = score(const.COMM_NET_NORM, three_year_lb_weeks)
 
         lrg_sentiment_lb_weeks = 15
-        df[const.LW_LRG_SENTIMENT] = metrics.rolling_cot_index(df[const.LARGE_NET], lrg_sentiment_lb_weeks)
+        df[const.LW_LRG_SENTIMENT] = score(const.LARGE_NET, lrg_sentiment_lb_weeks)
 
         OI_ZSCORE = const.OPEN_INTEREST + const.get_lookback_header_str(lookback) + const.ZSCORE
         if const.OPEN_INTEREST_XLS in df.columns:
@@ -1184,11 +1206,52 @@ class CotIndexer:
                 self._save_cache(instrument.df, cache_path, stamp=True)
                 return instrument.df
 
-    def _derive_metrics(self, inst_obj, df):
+    def _superseded_inputs(self, inst_obj, df, listing=None):
+        """The index inputs of the reports this frame's rows replaced, or None.
+
+        None on WEEKLY, which is what keeps that cadence on the row-count window every
+        book was measured on. On LATEST a week's Monday snapshot stops being a row once
+        Friday's report is in, but it is still a report inside the lookback, so its
+        positions are handed to `process_lookback` beside the frame: by date, carrying
+        the net, OI-normalized and percent-of-OI columns the range indexes score, each
+        by `cotmetrics.midweek`'s copy of the frame's own arithmetic.
+
+        A failed read is logged and answered None. The frame is then scored on its own
+        rows alone, the way it was before this existed.
+        """
+        if cadence.current_cadence() != cadence.LATEST:
+            return None
+        import cotdata
+        from cotdata.cot import SEMIWEEKLY_FROM
+
+        try:
+            every = cotdata.get_cot(inst_obj.code, cadence="all", listing=listing)
+        except Exception as e:
+            utils.cot_logger.warning(
+                f"_superseded_inputs: load failed for {inst_obj.symbol}: {e}")
+            return None
+        if every is None or every.empty:
+            return None
+        when = pd.DatetimeIndex(every.index)
+        if when.tz is not None:
+            every = every.set_axis(when.tz_localize(None))
+        every = every.sort_index()
+        kept = pd.DatetimeIndex(pd.to_datetime(df[const.REPORT_DATE_XLS]))
+        if kept.tz is not None:
+            kept = kept.tz_localize(None)
+        rows = every[(every.index >= SEMIWEEKLY_FROM) & ~every.index.isin(kept)]
+        if rows.empty:
+            return None
+        return pd.concat([midweek.net_positions(rows), midweek.normalized_positions(rows),
+                          midweek.percent_of_oi(rows)], axis=1)
+
+    def _derive_metrics(self, inst_obj, df, listing=None):
         """Every derived column, from a frame carrying the raw COT columns and prices.
 
         Split out of calculate_weekly_data so the E-mini frame (_emini_frame) runs
         exactly the same steps on its own positions rather than a copy of them.
+        `listing` is the cotdata listing the frame's positions were read on, so the
+        superseded reports (`_superseded_inputs`) are read on the same one.
         """
         df[const.PRICE_CHANGE] = (df[const.CLOSING_PRICE].pct_change() * 100).fillna(0).round(1)
 
@@ -1227,11 +1290,14 @@ class CotIndexer:
         df[const.LARGE_PCT_OI] = round((df[const.LARGE_NET] / (df[const.OPEN_INTEREST_XLS] + 1e-9)) * 100, 2)
         df[const.SMALL_PCT_OI] = round((df[const.SMALL_NET] / (df[const.OPEN_INTEREST_XLS] + 1e-9)) * 100, 2)
 
-        df = CotIndexer.process_lookback(["NPF", inst_obj.npf_lookback], inst_obj.symbol, df)
+        superseded = self._superseded_inputs(inst_obj, df, listing)
+        df = CotIndexer.process_lookback(["NPF", inst_obj.npf_lookback], inst_obj.symbol, df,
+                                         superseded)
         df = CotIndexer.copy_deprecated_custom_family(df)
         for lookback in self.lookbacks:
-            df = CotIndexer.process_lookback(lookback, inst_obj.symbol, df)
-        df = CotIndexer.process_lookback(["CMR", inst_obj.cmr_lookback], inst_obj.symbol, df)
+            df = CotIndexer.process_lookback(lookback, inst_obj.symbol, df, superseded)
+        df = CotIndexer.process_lookback(["CMR", inst_obj.cmr_lookback], inst_obj.symbol, df,
+                                         superseded)
         return df
 
     def calculate_weekly_data(self, force_refresh=False):
@@ -1691,8 +1757,9 @@ class CotIndexer:
     def _build_latest_state(self):
         """The LATEST cadence's _IndexState, or None when _state already is the answer.
 
-        The same pipeline as _build_state on the same raw reads, so the two cannot differ
-        in anything but which reports are in them. Two differences, both about the parquet
+        The same pipeline as _build_state on the same raw reads, so the two differ only
+        in which reports are rows and in the window the range indexes are scored on
+        (process_lookback's `superseded`). Two differences, both about the parquet
         cache. It is never WRITTEN (`_cache_writes`): other processes read that directory,
         livebook among them, and it holds the weekly series. And it is never served from
         (`force_refresh`), because prices there stop at the last weekly report.
@@ -1721,12 +1788,19 @@ class CotIndexer:
             return None
 
     def _latest_differs(self):
-        """Is any market's newest-report series not its weekly one?"""
+        """Does any market have a report the weekly read leaves out?
+
+        Not "are the two views' ROWS different". After Friday's report they are the same
+        rows, and the indexes still differ: LATEST scores each row against every report
+        in its window, that week's replaced Monday snapshot included (process_lookback),
+        and WEEKLY against one row a week. So from the first Monday snapshot on, this is
+        true for good and LATEST always has a state of its own.
+        """
         import cotdata
 
         for code in self._state.supported_instruments:
-            latest = cadence.latest_rows(cotdata.get_cot(code, cadence="all"))
-            if latest is not None and not latest.index.equals(cotdata.get_cot(code).index):
+            every = cotdata.get_cot(code, cadence="all")
+            if every is not None and not every.index.equals(cotdata.get_cot(code).index):
                 return True
         return False
 
@@ -1979,6 +2053,12 @@ class CotIndexer:
         except Exception as e:
             utils.cot_logger.warning(f"get_midweek_index: load failed for {code}: {e}")
             return midweek.empty_index()
+        if self.effective_cadence() == cadence.LATEST:
+            # The frame's own rows are scored on every report in the calendar window
+            # (process_lookback), so a Monday snapshot is scored the same way. It is
+            # then the number the board showed while that Monday was the newest row.
+            return self._not_charted(
+                midweek.every_report_index(every, weeks, normalized=normalized), instrument)
         dates = pd.DatetimeIndex(pd.to_datetime(df[const.REPORT_DATE_XLS]))
         if dates.tz is not None:
             dates = dates.tz_localize(None)
