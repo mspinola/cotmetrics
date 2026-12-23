@@ -1,4 +1,5 @@
-"""The LATEST cadence: newest report of each week, one row a week, weekly untouched."""
+"""The LATEST cadence: newest report of each week as its rows, every report in its
+index windows, weekly untouched."""
 
 import numpy as np
 import pandas as pd
@@ -175,13 +176,58 @@ def test_an_index_first_built_from_a_latest_request_still_caches_weekly(store):
     assert pd.to_datetime(cached[const.REPORT_DATE_XLS]).max() == D("2026-12-08")
 
 
-def test_friday_replaces_monday_and_the_two_views_meet(store):
+def test_friday_replaces_monday_as_a_row_and_keeps_it_in_the_window(store):
+    """Both views end on Wednesday's report. They are no longer one index: LATEST scores
+    that row against every report in its window, the Monday it replaced included."""
     ix = store.build()
+    with cadence.use_cadence(cadence.LATEST):
+        wednesday_board = {(lb, basis): ix.get_symbols_data("Gold", lb, basis).iloc[-1]
+                           for lb in ("26", "52", "CMR", "NPF") for basis in const.BASIS_CHOICES}
     store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
     assert ix.refresh_if_stale()
-    assert ix._latest is None, "the same reports, so one index serves both"
+    assert ix._latest is not None
     for which in cadence.CHOICES:
         assert newest(ix, which).index[-1] == D("2026-12-16")
+        assert D("2026-12-14") not in newest(ix, which).index
+
+    # The Monday the board showed on Wednesday reads back as the same numbers.
+    with cadence.use_cadence(cadence.LATEST):
+        for (lb, basis), row in wednesday_board.items():
+            back = ix.get_midweek_index("Gold", lb, basis).loc[D("2026-12-14")]
+            for col in (const.COMMS_IDX, const.LRG_IDX, const.SML_IDX):
+                assert back[col] == row[col], (lb, basis, col)
+
+
+@pytest.mark.parametrize("lookback, weeks", [("26", 26), ("52", 52), ("CMR", 30), ("NPF", 40)])
+def test_latest_scores_fridays_row_on_every_report_in_the_window(store, lookback, weeks):
+    store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
+    ix = store.build()
+    every = frame(store.dates)
+    net = every[const.COMM_LONG_POS_XLS] - every[const.COMM_SHORT_POS_XLS]
+    window = net[D("2026-12-16") - pd.Timedelta(days=7 * weeks):]
+    assert D("2026-12-14") in window.index and len(window) == weeks + 1
+    want = round((net.iloc[-1] - window.min()) / (window.max() - window.min()) * 100)
+    with cadence.use_cadence(cadence.LATEST):
+        assert ix.get_symbols_data("Gold", lookback)[const.COMMS_IDX].iloc[-1] == want
+    # WEEKLY is the row-count window on one report a week, as it always was.
+    one_a_week = net.drop(D("2026-12-14")).iloc[-(weeks + 1):]
+    assert newest(ix, cadence.WEEKLY, lookback)[const.COMMS_IDX].iloc[-1] == round(
+        (net.iloc[-1] - one_a_week.min()) / (one_a_week.max() - one_a_week.min()) * 100)
+
+
+def test_history_reads_the_same_on_both_views(store):
+    store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
+    ix = store.build()
+    for lookback in ("26", "52", "CMR", "NPF"):
+        latest, weekly = newest(ix, cadence.LATEST, lookback), newest(ix, cadence.WEEKLY, lookback)
+        pd.testing.assert_frame_equal(latest.iloc[:-1], weekly.iloc[:-1])
+
+
+def test_a_failed_read_of_the_replaced_reports_scores_the_rows_alone(store, monkeypatch):
+    store.dates = TUESDAYS + [D("2026-12-14"), D("2026-12-16")]
+    monkeypatch.setattr(CotIndexer, "_superseded_inputs", lambda *a, **k: None)
+    ix = store.build()
+    pd.testing.assert_frame_equal(newest(ix, cadence.LATEST), newest(ix, cadence.WEEKLY))
 
 
 def test_no_mid_week_mark_beside_a_row_that_is_already_the_snapshot(store):

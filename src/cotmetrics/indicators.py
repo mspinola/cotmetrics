@@ -365,6 +365,79 @@ def rolling_willco(col_to_search, lb_weeks):
     return _rolling_range_pct(col_to_search, lb_weeks, zero_nan=False)
 
 
+def calendar_range_pct(values, lb_weeks, zero_nan=True):
+    """``_rolling_range_pct`` on a CALENDAR window, over a date-indexed series.
+
+    Each observation is scored against every observation in the ``lb_weeks * 7`` days
+    ending on its own date, both ends included, however many that is. On one report a
+    week, seven days apart, that is the same ``lb_weeks + 1`` rows the row-count window
+    holds and the result is identical (pinned in tests/test_every_report.py). They part
+    when reports come twice a week: this window keeps its span and gains rows, where a
+    row count keeps its rows and loses half its span.
+
+    The cutoff is exact to the day, and that has a consequence worth knowing. A report
+    dated Wednesday counts back to a Wednesday, so the Tuesday report ``lb_weeks`` weeks
+    and a day earlier is out, although the Monday report two days before still held it.
+    It is the published CMR workbook's rule (``startD = end - weeks * 7``), and matching
+    that is why it is not padded here.
+
+    NaN where the series does not reach back to the window's start, the calendar form of
+    the row-count rule's "first ``lb_weeks`` rows".
+
+    ``values`` must be indexed by a sorted, tz-naive DatetimeIndex. Returns a Series on
+    that index.
+    """
+    s = pd.Series(np.asarray(values, dtype=float), index=pd.DatetimeIndex(values.index))
+    if lb_weeks < 0 or s.empty:
+        return pd.Series(np.nan, index=s.index)
+    span = pd.Timedelta(days=7 * int(lb_weeks))
+    roll = s.rolling(span, closed="both", min_periods=1)
+    lo = roll.min()
+    hi = roll.max()
+    result = (s - lo) / (hi - lo + 1e-9) * 100
+    if zero_nan:
+        result = result.fillna(0)
+    result = np.round(result, 0)
+    result[s.index - span < s.index[0]] = np.nan
+    return result
+
+
+def every_report_range_pct(base, dates, values, superseded, lb_weeks, since, zero_nan=True):
+    """A one-row-a-week index column with its recent rows rescored on every report.
+
+    ``base`` is the column the row-count window produced for a frame holding one report
+    a week (``rolling_cot_index`` or ``rolling_willco``), ``dates`` and ``values`` that
+    frame's report dates and the quantity being scored, and ``superseded`` the same
+    quantity for the reports the frame's rows REPLACED (a Monday snapshot once Friday's
+    report is in), by date. Rows dated on or after ``since`` are rescored by
+    ``calendar_range_pct`` over the union of the two; earlier rows are returned as they
+    came.
+
+    Only from ``since`` on purpose. Before the first twice-weekly report the two windows
+    hold the same rows except around a holiday-shifted report date, and a view that is
+    meant to add the mid-week reports should not also restate a decade of history by a
+    point here and there.
+    """
+    when = pd.DatetimeIndex(pd.to_datetime(dates))
+    if when.tz is not None:
+        when = when.tz_localize(None)
+    late = np.asarray(when >= since)
+    if not late.any():
+        return base
+    own = pd.Series(np.asarray(values, dtype=float), index=when)
+    parts = [own]
+    if superseded is not None and len(superseded):
+        extra = pd.Series(np.asarray(superseded, dtype=float),
+                          index=pd.DatetimeIndex(superseded.index))
+        parts.append(extra[~extra.index.isin(when)])
+    union = pd.concat(parts)
+    union = union[~union.index.duplicated(keep="first")].sort_index()
+    scored = calendar_range_pct(union, lb_weeks, zero_nan=zero_nan)
+    out = base.to_numpy(dtype=float, copy=True)
+    out[late] = scored.reindex(when[late]).to_numpy()
+    return pd.Series(out, index=base.index)
+
+
 # ── Breadth zones and regimes (vendor-published series, published cutoffs) ─────────────
 #
 # These classify daily breadth series that marketdata's ``series`` domain carries from

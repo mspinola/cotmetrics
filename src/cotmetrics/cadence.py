@@ -11,18 +11,30 @@ and Wednesday's on Friday. Two kinds of reader want two different things from th
   snapshot, and on Friday the Wednesday snapshot takes its place. For a viewer, whose job
   is to show what has been published.
 
-Both are ONE ROW A WEEK. That is the whole reason LATEST is not simply every report:
+Both are ONE ROW A WEEK, and that is why LATEST is not simply every report as rows:
 lookbacks here are row counts, so two rows a week would halve the calendar span of every
 window while still calling it 52 weeks.
 
+What LATEST does NOT do is forget the report a row replaced. Its 0-100 range indexes (the
+positioning index on both bases, WILLCO, the 3-year and sentiment indexes) are scored on
+every report inside the lookback's CALENDAR span, ``weeks * 7`` days back from the row's
+own date, the replaced Monday snapshots included. A high or low set on a Monday stays in
+the range until it ages out, whether or not Friday's report confirmed it. That is the
+published CMR workbook's rule, and on one report a week it is the row-count window to the
+row. The z-scores and correlations stay on one row a week. WEEKLY is untouched by any of
+this: one row a week, row-count windows, the inputs every book was measured on. See
+``CotIndexer.process_lookback`` and ``indicators.every_report_range_pct``.
+
 The price of LATEST is that its newest row can be REPLACED: a reading seen on Wednesday
-is gone on Friday. Nothing that logs a decision may read it.
+is gone on Friday as a row (it is still read back by ``get_midweek_index``, on the same
+window). Nothing that logs a decision may read it.
 
 A week whose Wednesday report is never published (late December) keeps its Monday row in
 LATEST and has no row in WEEKLY.
 
 Resolution order for a call: the context set by ``use_cadence`` or ``set_current``, then
-WEEKLY. LATEST costs a second index, so it is built only in a process that called
+WEEKLY. LATEST costs a second index, held from the first Monday snapshot on (the windows
+differ even in a week whose rows do not), so it is built only in a process that called
 ``enable_latest`` before the indexer was constructed.
 """
 from __future__ import annotations
